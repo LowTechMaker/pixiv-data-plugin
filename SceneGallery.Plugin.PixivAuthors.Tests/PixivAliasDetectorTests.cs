@@ -74,4 +74,27 @@ public sealed class PixivAliasDetectorTests
     [Fact]
     public void AParentMentionedOnlyInPassingDoesNotCount()
         => Assert.False(PixivAliasDetector.IsAliasOf("原神に登場するキャラクター。", "原神"));
+
+    [Theory]
+    // The real article of シーン配布(コイカツ), whose parent is not the tag it
+    // names: the cloud showed both spellings side by side (user report).
+    [InlineData("シーン配布(コイカツ!)の表記ゆれ", "シーン配布(コイカツ!)")]
+    [InlineData("シーン配布(コイカツ!)の表記ゆれ。", "シーン配布(コイカツ!)")]
+    [InlineData("「獣耳」の表記揺れ", "獣耳")]
+    [InlineData("『コイカツ!』の誤表記。", "コイカツ!")]
+    public void AnArticleThatIsOnlyAVariantNoteNamesItsTarget(string summary, string target)
+        => Assert.Equal(target, PixivAliasDetector.WholeVariantTarget(summary));
+
+    [Theory]
+    // A describing article that merely contains a variant noun somewhere.
+    [InlineData("けもみみとは、獣耳の表記揺れである。")]
+    [InlineData("ILLUSIONの3Dアダルトゲーム『コイカツ!』で作成され、利用可能なシーンデータに付けられるタグ。")]
+    // The noun is not at the end: the article goes on to describe something.
+    [InlineData("シーン配布(コイカツ!)の表記ゆれ。ただしpixivでは独自のタグとして使われている。")]
+    // A clause, not a name, before の.
+    [InlineData("コイカツ!で配布されたシーン、またはその表記ゆれ")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void ADescribingArticleNamesNoVariantTarget(string? summary)
+        => Assert.Null(PixivAliasDetector.WholeVariantTarget(summary));
 }

@@ -107,6 +107,41 @@ internal static class PixivAliasDetector
         return false;
     }
 
+    /// <summary>
+    /// Variant nouns: "a different way of writing", never "a part of".
+    /// </summary>
+    private static readonly string[] VariantNouns = ["表記ゆれ", "表記揺れ", "表記ブレ", "別表記", "誤表記", "誤字"];
+
+    /// <summary>
+    /// The tag a whole article names as its spelling variant, or null:
+    /// 「シーン配布(コイカツ!)の表記ゆれ」 says nothing but that, so the tag is
+    /// the other tag written differently, whatever pixiv reports as its parent.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="IsAliasOf"/> needs the target to be the parent, and here it
+    /// is not: シーン配布(コイカツ)'s parent is not シーン配布(コイカツ!), its
+    /// article names it, and the cloud showed the two side by side (user
+    /// report). This rule reads less to stay as safe: the summary must be
+    /// exactly "X の variant-noun", with at most quotes around X and a full
+    /// stop after, so a describing sentence can never match.
+    /// </remarks>
+    public static string? WholeVariantTarget(string? summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary)) return null;
+        var text = summary.Trim().TrimEnd('。', '.', '．').TrimEnd();
+        foreach (var noun in VariantNouns)
+        {
+            if (!text.EndsWith("の" + noun, StringComparison.Ordinal)) continue;
+            var target = text[..^(noun.Length + 1)].Trim();
+            if (target.Length >= 2 && target[0] is '「' or '『' && target[^1] is '」' or '』')
+                target = target[1..^1].Trim();
+            // One name, not a sentence: no clause break, no quote left inside.
+            if (target.Length == 0 || target.IndexOfAny(['、', '。', '，', '「', '」', '『', '』', 'は']) >= 0) return null;
+            return target;
+        }
+        return null;
+    }
+
     private static bool ContainsNamingNoun(string summary, int start, int window)
     {
         if (start >= summary.Length) return false;
