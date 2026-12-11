@@ -18,10 +18,12 @@ namespace SceneGallery.Plugin.PixivAuthors.Tests
                 .Select(type => type.Name).OrderBy(name => name, StringComparer.Ordinal);
             Assert.Equal(new[]
             {
-                nameof(ArtworkDiskCache), nameof(AuthorDiskCache), nameof(PixivAliasDetector), nameof(PixivApiClient),
+                nameof(ArtworkDiskCache), nameof(AuthorDiskCache), nameof(IPixivSignedInFetcher), nameof(IPixivWebSession),
+                nameof(PixivAliasDetector), nameof(PixivApiClient), nameof(PixivAuthorUrlParser),
                 nameof(PixivAuthorPlugin), nameof(PixivAvatarDownload), nameof(PixivFetchCoordinator), nameof(PixivFilenameParser),
-                nameof(PixivFolderNameParser), nameof(PixivRuntime), nameof(PixivTagDictionary), nameof(PixivTagLanguage),
-                nameof(PixivTagParser), nameof(PluginSettings), nameof(SauceNaoClient), nameof(SauceNaoImageEncoder),
+                nameof(PixivFolderNameParser), nameof(PixivRuntime), nameof(PixivSignedInFallback), nameof(PixivTagDictionary), nameof(PixivTagLanguage),
+                nameof(PixivTagParser), nameof(PixivSettings), nameof(PixivWebResponse), nameof(PixivWebViewClient),
+                nameof(SauceNaoClient), nameof(SauceNaoImageEncoder),
                 nameof(SauceNaoPixivResult), nameof(SauceNaoResponseParser), nameof(TagDiskCache),
             }.OrderBy(name => name, StringComparer.Ordinal), types);
         }
@@ -30,19 +32,21 @@ namespace SceneGallery.Plugin.PixivAuthors.Tests
         public void PublicContractAndCapabilitiesRemainCompatible()
         {
             Assert.Equal("SceneGallery.Plugin.PixivAuthors", Plugin.GetName().Name);
-            // The 1.3.0 NuGet package deliberately keeps the original binary assembly identity.
-            Assert.Equal(new Version(1, 0, 0, 0),
-                Assert.Single(Plugin.GetReferencedAssemblies(), reference => reference.Name == "SceneGallery.PluginSdk").Version);
             Assert.Equal(new[] { typeof(PixivAuthorPlugin), typeof(PixivFilenameParser), typeof(PixivFolderNameParser) }.OrderBy(t => t.FullName),
                 Plugin.GetExportedTypes().OrderBy(t => t.FullName));
             var entry = typeof(PixivAuthorPlugin);
             Assert.NotNull(entry.GetConstructor(Type.EmptyTypes));
-            Type[] capabilities = [typeof(IPlugin), typeof(IFolderAuthorProvider), typeof(ICardImportProvider),
-                typeof(IArtworkMetadataRefresher), typeof(IImportDestinationProvider), typeof(IReverseImageSearchProvider), typeof(IPluginSettingsProvider),
-                typeof(ITagDictionaryProvider), typeof(IDisposable)];
-            Assert.Equal(capabilities.OrderBy(t => t.FullName), entry.GetInterfaces().OrderBy(t => t.FullName));
-            var contractMethods = capabilities.SelectMany(t => entry.GetInterfaceMap(t).TargetMethods).Distinct().OrderBy(m => m.ToString());
-            Assert.Equal(contractMethods, entry.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly).OrderBy(m => m.ToString()));
+            Type[] capabilities = [typeof(IPlugin), typeof(IAuthorSource), typeof(IArtworkSource), typeof(IAuthorPostSource),
+                typeof(ITagDictionary), typeof(IReverseImageSearch), typeof(IAccountStatus), typeof(IAsyncDisposable)];
+            Assert.Equal(capabilities.SelectMany(t => t.GetInterfaces().Append(t)).Distinct().OrderBy(t => t.FullName),
+                entry.GetInterfaces().OrderBy(t => t.FullName));
+            // TryParseFilename, both TryParseFolderName and the tag FetchAsync are explicit implementations: two capabilities share those names.
+            Assert.Equal(new[]
+            {
+                "DisposeAsync", "FetchAsync", "GetArtworkUrl", "GetAuthorAsync", "GetProfileUrl", "GetStatusAsync", "InitializeAsync", "ListPostsAsync",
+                "SearchAsync", "TryGetCached", "TryParseAuthorUrl", "TryParseUrl",
+                "get_CanRefresh", "get_Destination", "get_IsConfigured", "get_ProviderId", "get_ServiceName", "get_Slot",
+            }, entry.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly).Select(m => m.Name).OrderBy(name => name, StringComparer.Ordinal));
             Assert.Equal(["TryParse", "TryParseUrl"], typeof(PixivFilenameParser).GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly).Select(m => m.Name).Order());
             Assert.Equal(typeof(ArtworkId), typeof(PixivFilenameParser).GetMethod("TryParse", [typeof(string)])!.ReturnType);
             Assert.Equal(typeof(ArtworkId), typeof(PixivFilenameParser).GetMethod("TryParseUrl", [typeof(string)])!.ReturnType);
@@ -50,40 +54,53 @@ namespace SceneGallery.Plugin.PixivAuthors.Tests
             Assert.Equal("TryParse", folder.Name);
             Assert.Equal(typeof(ParsedAuthor), folder.ReturnType);
             Assert.Equal(typeof(string), Assert.Single(folder.GetParameters()).ParameterType);
+            // The provider id is the key of the user's folders and sidecars; it never changes.
             Assert.Equal("pixiv", typeof(PixivFolderNameParser).GetField("ProviderId")!.GetRawConstantValue());
-            using var instance = new PixivAuthorPlugin();
-            Assert.Equal("Pixiv Authors", instance.Name);
-            Assert.Equal("pixiv", instance.ProviderId);
-            Assert.Equal("https://github.com/LowTechMaker/pixiv-data-plugin", Plugin.GetCustomAttributes<AssemblyMetadataAttribute>().Single(a => a.Key == "PluginUpdateUrl").Value);
-            Assert.Equal(typeof(Task<TagArticle>), typeof(ITagDictionaryProvider).GetMethod("FetchTagAsync")!.ReturnType);
-            Assert.Equal(typeof(TagArticle), typeof(ITagDictionaryProvider).GetMethod("TryGetCached")!.ReturnType);
+            Assert.Equal(typeof(Task<TagArticle?>), typeof(ITagDictionary).GetMethod("FetchAsync")!.ReturnType);
+            Assert.Equal(typeof(TagArticle), typeof(ITagDictionary).GetMethod("TryGetCached")!.ReturnType);
         }
 
         [Fact]
-        public void ShippingAssemblyHasNoHostPluginCommonRuntimeOrTestReferences()
-            => Assert.DoesNotContain(Plugin.GetReferencedAssemblies(), reference =>
+        public void ShippingAssemblyReferencesOnlyTheCompileOnlySdkAndCore()
+        {
+            var references = Plugin.GetReferencedAssemblies();
+            // SDK 2.x and Core 1.0 are compile-only contracts; the host provides them at run time.
+            // The SDK package is 2.1.0 (IAccountStatus), but its assembly version stays 2.0.0.0 for all of 2.x.
+            Assert.Equal(new Version(2, 0, 0, 0), Assert.Single(references, reference => reference.Name == "SceneGallery.PluginSdk").Version);
+            Assert.Equal(new Version(1, 0, 0, 0), Assert.Single(references, reference => reference.Name == "SceneGallery.PluginCore").Version);
+            Assert.DoesNotContain(references, reference =>
                 reference.Name!.StartsWith("KoikatsuSceneGallery", StringComparison.Ordinal)
-                || reference.Name.StartsWith("SceneGallery.", StringComparison.Ordinal) && reference.Name != "SceneGallery.PluginSdk"
+                || reference.Name.StartsWith("SceneGallery.PluginCommon", StringComparison.Ordinal)
+                || reference.Name.StartsWith("SceneGallery.Plugin.", StringComparison.Ordinal)
                 || reference.Name.StartsWith("NetArchTest", StringComparison.Ordinal)
                 || reference.Name.StartsWith("xunit", StringComparison.OrdinalIgnoreCase));
+        }
 
         [Fact]
         public void ParsersRemainPure()
             => AssertNoDependencies([typeof(PixivFilenameParser), typeof(PixivFolderNameParser), typeof(SauceNaoResponseParser), typeof(SauceNaoPixivResult),
-                typeof(PixivTagParser), typeof(PixivTagLanguage), typeof(PixivAliasDetector)],
+                typeof(PixivTagParser), typeof(PixivTagLanguage), typeof(PixivAliasDetector), typeof(PixivAuthorUrlParser)],
                 "System.Net.Http", "System.IO.File", "System.IO.Directory", "Windows.",
                 typeof(PixivFetchCoordinator).FullName!, typeof(PixivRuntime).FullName!, typeof(PixivApiClient).FullName!,
-                typeof(SauceNaoClient).FullName!, typeof(AuthorDiskCache).FullName!, typeof(ArtworkDiskCache).FullName!, typeof(IPluginHost).FullName!);
+                typeof(SauceNaoClient).FullName!, typeof(AuthorDiskCache).FullName!, typeof(ArtworkDiskCache).FullName!, typeof(IPluginContext).FullName!);
 
         [Fact]
         public void TransportCannotOwnProviderPolicyOrPersistence()
             => AssertNoDependencies([typeof(PixivApiClient), typeof(SauceNaoClient)],
                 typeof(PixivRuntime).FullName!, typeof(PixivFetchCoordinator).FullName!, typeof(AuthorDiskCache).FullName!,
-                typeof(ArtworkDiskCache).FullName!, typeof(PluginSettings).FullName!, typeof(IPluginHost).FullName!);
+                typeof(ArtworkDiskCache).FullName!, typeof(PixivSettings).FullName!, typeof(IPluginContext).FullName!,
+                // The signed-in retry is reached only through its seam, never the browser itself.
+                typeof(PixivSignedInFallback).FullName!, typeof(PixivWebViewClient).FullName!, "SceneGallery.PluginCore.WebView", "Microsoft.Web.WebView2");
+
+        [Fact]
+        public void SignedInFallbackReachesTheBrowserOnlyThroughItsSession()
+            => AssertNoDependencies([typeof(PixivSignedInFallback)],
+                typeof(PixivWebViewClient).FullName!, "SceneGallery.PluginCore.WebView", "Microsoft.Web.WebView2",
+                typeof(PixivApiClient).FullName!, typeof(PixivFetchCoordinator).FullName!, typeof(PixivRuntime).FullName!);
 
         [Fact]
         public void PersistenceCannotDependOnTransportOrRuntime()
-            => AssertNoDependencies([typeof(AuthorDiskCache), typeof(ArtworkDiskCache), typeof(TagDiskCache), typeof(PluginSettings)],
+            => AssertNoDependencies([typeof(AuthorDiskCache), typeof(ArtworkDiskCache), typeof(TagDiskCache), typeof(PixivSettings)],
                 typeof(PixivApiClient).FullName!, typeof(SauceNaoClient).FullName!, typeof(PixivRuntime).FullName!, typeof(PixivFetchCoordinator).FullName!);
 
         [Fact]
@@ -94,7 +111,7 @@ namespace SceneGallery.Plugin.PixivAuthors.Tests
         [Fact]
         public void FetchCoordinationAndAvatarStagingCannotReachHostBrowserOrReverseSearch()
             => AssertNoDependencies([typeof(PixivFetchCoordinator), typeof(PixivTagDictionary), typeof(PixivAvatarDownload)],
-                typeof(IPluginHost).FullName!, "Windows.", typeof(SauceNaoClient).FullName!,
+                typeof(IPluginContext).FullName!, "Windows.", typeof(SauceNaoClient).FullName!,
                 typeof(SauceNaoImageEncoder).FullName!);
 
         [Fact]
@@ -112,11 +129,19 @@ namespace SceneGallery.Plugin.PixivAuthors.Tests
         }
 
         [Fact]
-        public void CommonSourcesRemainProviderAgnostic()
+        public void CoreIsReferencedNotEmbeddedAndOnlyTheWebViewClientNeedsTheWebViewPart()
         {
-            var selected = Types.InAssembly(Plugin).That().ResideInNamespace("SceneGallery.PluginCommon");
-            Assert.NotEmpty(selected.GetTypes());
-            Assert.True(selected.ShouldNot().HaveDependencyOnAny("SceneGallery.PluginSdk", "SceneGallery.Plugin.PixivAuthors").GetResult().IsSuccessful);
+            // 1.x compiled the PluginCommon sources into the plugin; Core 1.0 is a shared assembly the host loads.
+            Assert.Empty(Types.InAssembly(Plugin).That().ResideInNamespace("SceneGallery.PluginCore").GetTypes());
+            Assert.Empty(Types.InAssembly(Plugin).That().ResideInNamespace("SceneGallery.PluginCommon").GetTypes());
+            // M3: the signed-in retry needs Core's WebView page, and only its adapter may touch it.
+            var result = Types.InAssembly(Plugin).That().ResideInNamespace("SceneGallery.Plugin.PixivAuthors")
+                // Excludes the adapter and, should the engine list them, its compiler-generated nested types.
+                .And().DoNotHaveNameMatching("^(" + nameof(PixivWebViewClient) + "$|<)")
+                .ShouldNot().HaveDependencyOnAny("SceneGallery.PluginCore.WebView", "Microsoft.Web.WebView2").GetResult();
+            Assert.True(result.IsSuccessful, string.Join(", ", result.FailingTypes?.Select(t => t.FullName) ?? []));
+            Assert.False(Types.InAssembly(Plugin).That().HaveName(nameof(PixivWebViewClient))
+                .ShouldNot().HaveDependencyOn("SceneGallery.PluginCore.WebView").GetResult().IsSuccessful);
         }
 
         private static void AssertNoDependencies(Type[] types, params string[] forbidden)

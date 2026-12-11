@@ -68,7 +68,7 @@ internal static class PixivTagParser
                 ArticleUrl: ArticleUrl(requestedTag),
                 AliasOf: PixivAliasDetector.IsAliasOf(NonEmpty(pedia, "abstract"), nearestParent)
                     ? nearestParent
-                    : null);
+                    : PixivAliasDetector.WholeVariantTarget(NonEmpty(pedia, "abstract")));
         }
     }
 

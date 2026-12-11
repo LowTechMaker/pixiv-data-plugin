@@ -36,9 +36,13 @@ internal sealed class TagDiskCache : IDisposable
         string? AliasOf = null,
         int Schema = 0)
     {
+        // A stored article gets the whole-sentence variant rule on read: it
+        // needs only the summary, which every entry kept, so entries written
+        // before the rule fold too without being fetched again.
         public TagArticle ToArticle() => new(
             Tag, Translation, Reading, Summary, ImageUrl,
-            ParentTags ?? [], ChildTags ?? [], ArticleUrl, AliasOf);
+            ParentTags ?? [], ChildTags ?? [], ArticleUrl,
+            AliasOf ?? PixivAliasDetector.WholeVariantTarget(Summary));
 
         public static CachedTagArticle From(TagArticle article) => new(
             article.Tag, article.Translation, article.Reading,

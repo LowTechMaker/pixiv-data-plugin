@@ -295,6 +295,23 @@ public sealed class TagDiskCacheTests : IDisposable
     }
 
     [Fact]
+    public void AStoredVariantNoteFoldsWithoutBeingFetchedAgain()
+    {
+        // Cached at the current schema, before the whole-sentence variant rule:
+        // its alias was recorded as none. The summary is enough to fold it now.
+        File.WriteAllText(Path.Combine(_dir, "tags.json"), """
+            {"zh_tw\u0000シーン配布(コイカツ)":{"Tag":"シーン配布(コイカツ)","Translation":null,"Reading":null,
+             "Summary":"シーン配布(コイカツ!)の表記ゆれ","ImageUrl":null,"ParentTags":["コイカツ!"],
+             "ChildTags":[],"ArticleUrl":"https://dic.pixiv.net/a/x",
+             "FetchedAt":"2026-11-20T09:12:13+00:00","Missing":false,"AliasOf":null,"Schema":1}}
+            """);
+
+        using var cache = NewCache();
+        Assert.True(cache.TryGet("シーン配布(コイカツ)", "zh_tw", out var article));
+        Assert.Equal("シーン配布(コイカツ!)", article!.AliasOf);
+    }
+
+    [Fact]
     public void AnUnreadableCacheStartsFreshInsteadOfThrowing()
     {
         File.WriteAllText(Path.Combine(_dir, "tags.json"), "{ not json");

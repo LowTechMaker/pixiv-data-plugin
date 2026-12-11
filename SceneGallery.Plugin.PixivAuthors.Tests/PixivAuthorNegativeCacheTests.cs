@@ -254,7 +254,7 @@ public sealed class PixivAuthorNegativeCacheTests
     private sealed class PluginTestContext : IDisposable
     {
         private const string UserId = "12345";
-        private readonly string _storageDirectory = CreateTempDirectory();
+        private readonly FakePluginContext _context = new();
         private readonly PixivAuthorPlugin _plugin = new();
 
         public PluginTestContext(
@@ -266,29 +266,29 @@ public sealed class PixivAuthorNegativeCacheTests
                 Logs.Add,
                 Handler,
                 [TimeSpan.Zero, TimeSpan.Zero]);
-            _plugin.InitializeForTests(new TestPluginHost(_storageDirectory, Logs.Add), client);
+            _plugin.InitializeForTests(_context, client).GetAwaiter().GetResult();
         }
 
         public SequenceHttpMessageHandler Handler { get; }
 
-        public List<string> Logs { get; } = [];
+        public List<string> Logs => _context.Log.Messages;
 
         public Task<AuthorInfo?> FetchAsync(CancellationToken cancellationToken = default)
-            => _plugin.GetAuthorInfoAsync(
+            => _plugin.GetAuthorAsync(
                 new AuthorKey(PixivFolderNameParser.ProviderId, UserId),
                 forceRefresh: false,
                 cancellationToken);
 
-        public Task<ArtworkInfo?> FetchArtworkAsync(CancellationToken cancellationToken = default)
-            => _plugin.FetchArtworkInfoAsync(
+        public async Task<ArtworkInfo?> FetchArtworkAsync(CancellationToken cancellationToken = default)
+            => (await _plugin.FetchAsync(
                 new ArtworkId(PixivFolderNameParser.ProviderId, "67890"),
-                cancellationToken,
-                saveToLocalCache: true);
+                new ArtworkFetchOptions(PersistLocally: true),
+                cancellationToken)).Info;
 
         public void Dispose()
         {
-            _plugin.Dispose();
-            TryDeleteDirectory(_storageDirectory);
+            _plugin.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            _context.Dispose();
         }
     }
 
@@ -311,10 +311,4 @@ public sealed class PixivAuthorNegativeCacheTests
         }
     }
 
-    private sealed class TestPluginHost(string storageDirectory, Action<string> log) : IPluginHost
-    {
-        public string StorageDirectory { get; } = storageDirectory;
-
-        public void Log(string message) => log(message);
-    }
 }
