@@ -9,23 +9,23 @@ public sealed class PixivLifetimeTests
     [Fact]
     public async Task Dispose_WithAdmittedPreviewPromotion_WaitsForCommitAndFlushesWithoutRefetch()
     {
-        var storage = Path.Combine(Path.GetTempPath(), "pixiv-lifetime-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(storage);
+        using var context = new FakePluginContext();
+        var storage = context.StorageDirectory;
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new Handler(new StringContent("""{"body":{"userId":"42","userName":"Artist","title":"Promoted","tags":{"tags":[]}}}"""));
-        using var plugin = new PixivAuthorPlugin();
-        plugin.InitializeForTests(new Host(storage), new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, handler, []),
+        await using var plugin = new PixivAuthorPlugin();
+        await plugin.InitializeForTests(context, new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, handler, []),
             disposeTimeout: TimeSpan.Zero, beforePreviewPromotion: () => { started.TrySetResult(); return release.Task; });
         var id = new ArtworkId("pixiv", "67890");
-        var preview = await plugin.FetchArtworkInfoAsync(id, default, saveToLocalCache: false);
-        Assert.False(preview!.IsSavedLocally);
-        var promotion = plugin.FetchArtworkInfoAsync(id, default);
+        var preview = await plugin.FetchAsync(id, new ArtworkFetchOptions(PersistLocally: false), default);
+        Assert.False(preview.Info!.IsSavedLocally);
+        var promotion = plugin.FetchAsync(id, new ArtworkFetchOptions(), default);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        plugin.Dispose();
+        await plugin.DisposeAsync();
         try { Assert.False(plugin.DisposalCompletion.IsCompleted); }
         finally { release.TrySetResult(); }
-        Assert.True((await promotion)!.IsSavedLocally);
+        Assert.True((await promotion).Info!.IsSavedLocally);
         await plugin.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, handler.RequestCount);
         using (var reloaded = new ArtworkDiskCache(storage, _ => { }))
@@ -33,14 +33,13 @@ public sealed class PixivLifetimeTests
             Assert.True(reloaded.TryGet(id.Id, out var entry));
             Assert.Equal("Promoted", entry.Title);
         }
-        Directory.Delete(storage, recursive: true);
     }
 
     [Fact]
     public async Task Dispose_WithEncoderStillRunning_DefersPersistenceUntilProducerEnds()
     {
-        var storage = Path.Combine(Path.GetTempPath(), "pixiv-lifetime-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(storage);
+        using var context = new FakePluginContext();
+        var storage = context.StorageDirectory;
         var image = Path.Combine(storage, "input.png");
         await File.WriteAllBytesAsync(image, [1]);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -52,41 +51,41 @@ public sealed class PixivLifetimeTests
             await release.Task;
             return new MemoryStream([1]);
         });
-        using var plugin = new PixivAuthorPlugin();
-        plugin.InitializeForTests(new Host(storage),
+        await using var plugin = new PixivAuthorPlugin();
+        await plugin.InitializeForTests(context,
             new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, new Handler(), []), sauce, TimeSpan.Zero);
-        var search = plugin.SearchImageAsync(image, "private-key", default);
+        context.Settings.Set(PixivSettings.SauceNaoKey, "private-key");
+        var search = plugin.SearchAsync(image, default);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        plugin.Dispose();
+        await plugin.DisposeAsync();
         try
         {
             Assert.True(handler.Disposed);
             Assert.False(plugin.DisposalCompletion.IsCompleted);
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => plugin.SearchImageAsync(image, "private-key", default));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => plugin.SearchAsync(image, default));
         }
         finally { release.TrySetResult(); }
         await Record.ExceptionAsync(async () => await search);
         await plugin.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(5));
-        plugin.Dispose();
+        await plugin.DisposeAsync();
         Assert.Equal(1, handler.DisposeCount);
-        Directory.Delete(storage, recursive: true);
     }
 
     [Fact]
     public async Task Dispose_TracksSharedProducerAfterItsOnlyWaiterCancels()
     {
-        var storage = Path.Combine(Path.GetTempPath(), "pixiv-lifetime-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(storage);
+        using var context = new FakePluginContext();
+        var storage = context.StorageDirectory;
         var body = new PixivRefreshTests.GatedContent("{\"body\":{\"name\":\"Artist\"}}");
-        using var plugin = new PixivAuthorPlugin();
-        plugin.InitializeForTests(new Host(storage),
+        await using var plugin = new PixivAuthorPlugin();
+        await plugin.InitializeForTests(context,
             new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, new Handler(body), []), disposeTimeout: TimeSpan.Zero);
         using var caller = new CancellationTokenSource();
-        var fetch = plugin.GetAuthorInfoAsync(new AuthorKey("pixiv", "12345"), false, caller.Token);
+        var fetch = plugin.GetAuthorAsync(new AuthorKey("pixiv", "12345"), false, caller.Token);
         await body.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         caller.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await fetch);
-        plugin.Dispose();
+        await plugin.DisposeAsync();
         try { Assert.False(plugin.DisposalCompletion.IsCompleted); }
         finally { body.Release.TrySetResult(); }
         await plugin.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(5));
@@ -97,47 +96,45 @@ public sealed class PixivLifetimeTests
             Assert.True(reloaded.TryGet("12345", out var entry));
             Assert.Equal("Artist", entry.Name);
         }
-        Directory.Delete(storage, recursive: true);
     }
 
     [Fact]
     public async Task Dispose_TracksTagProducerAfterItsOnlyWaiterCancels()
     {
-        var storage = Path.Combine(Path.GetTempPath(), "pixiv-lifetime-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(storage);
+        using var context = new FakePluginContext();
+        var storage = context.StorageDirectory;
         var body = new PixivRefreshTests.GatedContent("""{"error":false,"body":{"tag":"test","pixpedia":{"abstract":"article"}}}""");
-        using var plugin = new PixivAuthorPlugin();
-        plugin.InitializeForTests(new Host(storage),
+        await using var plugin = new PixivAuthorPlugin();
+        await plugin.InitializeForTests(context,
             new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, new Handler(body), []), disposeTimeout: TimeSpan.Zero);
 
         using var caller = new CancellationTokenSource();
-        var fetch = plugin.FetchTagAsync("test", "en", caller.Token);
+        var fetch = ((ITagDictionary)plugin).FetchAsync("test", "en", caller.Token);
         await body.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         caller.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await fetch);
 
-        plugin.Dispose();
+        await plugin.DisposeAsync();
         try { Assert.False(plugin.DisposalCompletion.IsCompleted); }
         finally { body.Release.TrySetResult(); }
         await plugin.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(5));
-        Directory.Delete(storage, recursive: true);
     }
 
     [Fact]
     public async Task TagFetch_CancelledWaiterDoesNotCancelOtherWaiterOrSharedCacheCommit()
     {
-        var storage = Path.Combine(Path.GetTempPath(), "pixiv-lifetime-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(storage);
+        using var context = new FakePluginContext();
+        var storage = context.StorageDirectory;
         var body = new PixivRefreshTests.GatedContent("""{"error":false,"body":{"tag":"test","pixpedia":{"abstract":"article"}}}""");
         var handler = new Handler(body);
-        using var plugin = new PixivAuthorPlugin();
-        plugin.InitializeForTests(new Host(storage),
+        await using var plugin = new PixivAuthorPlugin();
+        await plugin.InitializeForTests(context,
             new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, handler, []));
 
         using var cancelledCaller = new CancellationTokenSource();
-        var first = plugin.FetchTagAsync("test", "en", cancelledCaller.Token);
+        var first = ((ITagDictionary)plugin).FetchAsync("test", "en", cancelledCaller.Token);
         await body.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var second = plugin.FetchTagAsync("test", "en", CancellationToken.None);
+        var second = ((ITagDictionary)plugin).FetchAsync("test", "en", CancellationToken.None);
         cancelledCaller.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await first);
         body.Release.TrySetResult();
@@ -146,28 +143,27 @@ public sealed class PixivLifetimeTests
         Assert.NotNull(article);
         Assert.Equal("article", article.Summary);
         Assert.Equal(1, handler.RequestCount);
-        plugin.Dispose();
+        await plugin.DisposeAsync();
         await plugin.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(5));
         using (var reloaded = new TagDiskCache(storage, _ => { }))
         {
             Assert.True(reloaded.TryGet("test", "en", out var cachedArticle));
             Assert.Equal("article", cachedArticle!.Summary);
         }
-        Directory.Delete(storage, recursive: true);
     }
 
     [Fact]
     public async Task Dispose_RejectsNewFetches()
     {
-        var storage = Path.Combine(Path.GetTempPath(), "pixiv-lifetime-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(storage);
-        using var plugin = new PixivAuthorPlugin();
-        plugin.InitializeForTests(new Host(storage), new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, new Handler(), []));
-        plugin.Dispose();
+        using var context = new FakePluginContext();
+        var storage = context.StorageDirectory;
+        await using var plugin = new PixivAuthorPlugin();
+        await plugin.InitializeForTests(context, new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, new Handler(), []));
+        await plugin.DisposeAsync();
         try
         {
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => plugin.GetAuthorInfoAsync(new AuthorKey("pixiv", "12345"), false, default));
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => plugin.FetchArtworkInfoAsync(new ArtworkId("pixiv", "67890"), default));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => plugin.GetAuthorAsync(new AuthorKey("pixiv", "12345"), false, default));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => plugin.FetchAsync(new ArtworkId("pixiv", "67890"), new ArtworkFetchOptions(), default));
         }
         finally { Directory.Delete(storage, recursive: true); }
     }
@@ -183,10 +179,5 @@ public sealed class PixivLifetimeTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content ?? new StringContent("{}", Encoding.UTF8, "application/json") });
         }
         protected override void Dispose(bool disposing) { Disposed = true; DisposeCount++; base.Dispose(disposing); }
-    }
-    private sealed class Host(string storage) : IPluginHost
-    {
-        public string StorageDirectory => storage;
-        public void Log(string message) { }
     }
 }

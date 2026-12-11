@@ -94,21 +94,21 @@ public sealed class PixivRefreshTests
     private sealed class Context : IDisposable
     {
         private readonly PixivAuthorPlugin _plugin = new();
-        internal string Storage { get; } = Path.Combine(Path.GetTempPath(), "pixiv-refresh-tests", Guid.NewGuid().ToString("N"));
+        private readonly FakePluginContext _context = new();
+        internal string Storage => _context.StorageDirectory;
         internal Handler Handler { get; }
         internal Context(Func<HttpRequestMessage, int, HttpContent> respond)
         {
-            Directory.CreateDirectory(Storage);
             Handler = new Handler(respond);
             var client = new PixivApiClient(new RateLimiter(TimeSpan.Zero), _ => { }, Handler, []);
-            _plugin.InitializeForTests(new Host(Storage), client);
+            _plugin.InitializeForTests(_context, client).GetAwaiter().GetResult();
         }
         internal Task<AuthorInfo?> Fetch(bool force = false)
-            => _plugin.GetAuthorInfoAsync(new AuthorKey("pixiv", "12345"), force, CancellationToken.None);
+            => _plugin.GetAuthorAsync(new AuthorKey("pixiv", "12345"), force, CancellationToken.None);
         public void Dispose()
         {
-            _plugin.Dispose();
-            Directory.Delete(Storage, recursive: true);
+            _plugin.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            _context.Dispose();
         }
     }
 
@@ -118,10 +118,5 @@ public sealed class PixivRefreshTests
         internal int Calls => Volatile.Read(ref _calls);
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = respond(request, Interlocked.Increment(ref _calls)) });
-    }
-    private sealed class Host(string storage) : IPluginHost
-    {
-        public string StorageDirectory => storage;
-        public void Log(string message) { }
     }
 }

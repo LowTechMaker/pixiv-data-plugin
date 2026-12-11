@@ -18,7 +18,7 @@ internal sealed class PixivFetchCoordinator
     private readonly object _authorGate = new();
     private readonly Dictionary<string, AuthorOperation> _inFlight = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _authorGenerations = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Lazy<Task<ArtworkRefreshResult>>> _artworkInFlight = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Lazy<Task<ArtworkFetchResult>>> _artworkInFlight = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ArtworkDiskCache.CachedArtwork> _unsavedArtworkDetails = new(StringComparer.Ordinal);
 
     public PixivFetchCoordinator(
@@ -45,6 +45,78 @@ internal sealed class PixivFetchCoordinator
 
     internal static string GetProfileUrl(AuthorKey key)
         => $"https://www.pixiv.net/users/{key.Id}";
+
+    // The last account name found for the sign-in status, in memory only.
+    private (string UserId, string Name)? _accountName;
+
+    /// <summary>
+    /// The signed-in account's display name for the sign-in status, or null when it cannot be found in time.
+    /// <paramref name="userId"/> comes from the session cookie: it is used only in memory here — read-only
+    /// against the author cache, then the anonymous user endpoint — and is never logged, cached or written.
+    /// Failures are logged by exception type only. Caller cancellation propagates; the lookup's own time limit
+    /// (<paramref name="timeout"/>, so a busy rate limiter cannot cost the whole status) gives null.
+    /// </summary>
+    internal async Task<string?> LookUpAccountNameAsync(string userId, TimeSpan timeout, CancellationToken ct)
+    {
+        if (userId.Length == 0 || !userId.All(char.IsAsciiDigit)) return null;
+        lock (_authorGate)
+        {
+            if (_accountName is { } known && known.UserId == userId) return known.Name;
+            // Read-only: the user may have imported their own works, so the author may already be cached.
+            if (_cache.TryGet(userId, out var cached) && !cached.Failed && !string.IsNullOrWhiteSpace(cached.Name))
+            {
+                _accountName = (userId, cached.Name);
+                return cached.Name;
+            }
+        }
+
+        using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeToken);
+        limited.CancelAfter(timeout);
+        try
+        {
+            var name = await _client.FetchAccountNameAsync(userId, limited.Token).ConfigureAwait(false);
+            if (name is not null)
+                lock (_authorGate) _accountName = (userId, name);
+            return name;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log($"pixiv: could not look up the signed-in account's name ({ex.GetType().Name})");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The author's post ids, newest first. Not cached: the list changes whenever
+    /// the author posts, and one request is cheap next to fetching each post.
+    /// Null when the author cannot be listed.
+    /// </summary>
+    public Task<IReadOnlyList<ArtworkId>?> ListAuthorPostsAsync(AuthorKey key, CancellationToken ct)
+    {
+        if (key.ProviderId != PixivFolderNameParser.ProviderId)
+            return Task.FromResult<IReadOnlyList<ArtworkId>?>(null);
+
+        return _operations.RunProducerAsync(async () =>
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeToken);
+            try
+            {
+                var ids = await _client.FetchAuthorArtworkIdsAsync(key.Id, linked.Token).ConfigureAwait(false);
+                return (IReadOnlyList<ArtworkId>?)ids?
+                    .Select(id => new ArtworkId(PixivFolderNameParser.ProviderId, id)).ToList();
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                _log($"pixiv user {key.Id}: could not list posts ({ex.GetType().Name})");
+                return null;
+            }
+        });
+    }
 
     public Task<AuthorInfo?> GetAuthorInfoAsync(
         AuthorKey key,
@@ -156,31 +228,40 @@ internal sealed class PixivFetchCoordinator
     // downloading it so the UI falls back to its own person glyph.
     private static bool IsDefaultAvatar(string url) => url.Contains("no_profile", StringComparison.Ordinal);
 
-    public Task<ArtworkInfo?> FetchArtworkInfoAsync(
-        ArtworkId id,
-        CancellationToken ct,
-        bool saveToLocalCache = true)
+    /// <summary>
+    /// The one artwork entry point (IArtworkSource.FetchAsync). An ordinary lookup is answered from the
+    /// cache when it can be; <see cref="ArtworkFetchOptions.BypassCache"/> goes to pixiv whatever the cache
+    /// holds and replaces the cached copy with the answer. A failed or missing answer leaves the cache as
+    /// it was: a re-fetch that cannot reach pixiv must not throw away what an earlier import did get.
+    /// </summary>
+    /// <remarks>
+    /// A re-fetch always persists, since replacing the cached copy is its whole purpose, and has its own
+    /// in-flight key so it never settles for a cached answer an ordinary lookup of the same artwork is returning.
+    /// </remarks>
+    public Task<ArtworkFetchResult> FetchAsync(ArtworkId id, ArtworkFetchOptions options, CancellationToken ct)
     {
         if (id.ProviderId != PixivFolderNameParser.ProviderId)
-            return Task.FromResult<ArtworkInfo?>(null);
+            return Task.FromResult(ArtworkFetchResult.Failed);
 
-        Lazy<Task<ArtworkRefreshResult>>? lazy = null;
+        var refresh = options.BypassCache;
+        var saveToLocalCache = options.PersistLocally || refresh;
+        Lazy<Task<ArtworkFetchResult>>? lazy = null;
         bool promote;
         lock (_authorGate)
         {
             if (_operations.IsDisposing)
-                return Task.FromException<ArtworkInfo?>(new ObjectDisposedException(nameof(PixivFetchCoordinator)));
+                return Task.FromException<ArtworkFetchResult>(new ObjectDisposedException(nameof(PixivFetchCoordinator)));
             // Old entries without titles need refetching for artwork folder names.
-            if (_artworkCache.TryGet(id.Id, out var cached) && cached.Title != null)
-                return Task.FromResult(ToArtworkInfo(id, cached, isSavedLocally: true));
-            promote = saveToLocalCache && _unsavedArtworkDetails.ContainsKey(id.Id);
+            if (!refresh && _artworkCache.TryGet(id.Id, out var cached) && cached.Title != null)
+                return Task.FromResult(ToFetchResult(ToArtworkInfo(id, cached, isSavedLocally: true)));
+            promote = !refresh && saveToLocalCache && _unsavedArtworkDetails.ContainsKey(id.Id);
             if (!promote)
             {
-                var inFlightKey = $"{id.Id}:{saveToLocalCache}";
+                var inFlightKey = refresh ? $"{id.Id}:refresh" : $"{id.Id}:{saveToLocalCache}";
                 if (!_artworkInFlight.TryGetValue(inFlightKey, out lazy))
                 {
-                    Lazy<Task<ArtworkRefreshResult>> selected = null!;
-                    selected = new Lazy<Task<ArtworkRefreshResult>>(() => _operations.RunProducerAsync(
+                    Lazy<Task<ArtworkFetchResult>> selected = null!;
+                    selected = new Lazy<Task<ArtworkFetchResult>>(() => _operations.RunProducerAsync(
                         () => FetchArtworkAsync(id, saveToLocalCache, inFlightKey, selected, _lifetimeToken)));
                     lazy = selected;
                     _artworkInFlight[inFlightKey] = lazy;
@@ -189,46 +270,13 @@ internal sealed class PixivFetchCoordinator
         }
         // Admission and producer completion run outside the state lock. Completion may
         // trigger deferred persistence, so it must never re-enter while this lock is held.
-        return (promote ? PromotePreviewAsync(id) : InfoOf(lazy!.Value)).WaitAsync(ct);
+        return (promote ? PromotePreviewAsync(id) : lazy!.Value).WaitAsync(ct);
     }
 
-    private static async Task<ArtworkInfo?> InfoOf(Task<ArtworkRefreshResult> result)
-        => (await result.ConfigureAwait(false)).Info;
+    private static ArtworkFetchResult ToFetchResult(ArtworkInfo? info)
+        => info is null ? ArtworkFetchResult.Failed : ArtworkFetchResult.Found(info);
 
-    /// <summary>
-    /// Fetches <paramref name="id"/> from pixiv whatever the cache holds, and
-    /// replaces the cached copy with the answer. A failed or missing answer
-    /// leaves the cache as it was: a re-fetch that cannot reach pixiv must not
-    /// throw away what an earlier import did get.
-    /// </summary>
-    /// <remarks>
-    /// Its own in-flight key, so a re-fetch never settles for a cached answer
-    /// an ordinary lookup of the same artwork happens to be returning.
-    /// </remarks>
-    public Task<ArtworkRefreshResult> RefreshArtworkAsync(ArtworkId id, CancellationToken ct)
-    {
-        if (id.ProviderId != PixivFolderNameParser.ProviderId)
-            return Task.FromResult(ArtworkRefreshResult.Failed);
-
-        Lazy<Task<ArtworkRefreshResult>>? lazy;
-        lock (_authorGate)
-        {
-            if (_operations.IsDisposing)
-                return Task.FromException<ArtworkRefreshResult>(new ObjectDisposedException(nameof(PixivFetchCoordinator)));
-            var inFlightKey = $"{id.Id}:refresh";
-            if (!_artworkInFlight.TryGetValue(inFlightKey, out lazy))
-            {
-                Lazy<Task<ArtworkRefreshResult>> selected = null!;
-                selected = new Lazy<Task<ArtworkRefreshResult>>(() => _operations.RunProducerAsync(
-                    () => FetchArtworkAsync(id, saveToLocalCache: true, inFlightKey, selected, _lifetimeToken)));
-                lazy = selected;
-                _artworkInFlight[inFlightKey] = lazy;
-            }
-        }
-        return lazy.Value.WaitAsync(ct);
-    }
-
-    private Task<ArtworkInfo?> PromotePreviewAsync(ArtworkId id)
+    private Task<ArtworkFetchResult> PromotePreviewAsync(ArtworkId id)
         => _operations.RunProducerAsync(async () =>
         {
             // Optional scheduling seam for deterministic shutdown-vs-commit tests.
@@ -237,11 +285,11 @@ internal sealed class PixivFetchCoordinator
             lock (_authorGate)
             {
                 if (_artworkCache.TryGet(id.Id, out var cached) && cached.Title is not null)
-                    return ToArtworkInfo(id, cached, isSavedLocally: true);
+                    return ToFetchResult(ToArtworkInfo(id, cached, isSavedLocally: true));
                 if (!_unsavedArtworkDetails.Remove(id.Id, out var unsaved))
-                    return null;
+                    return ArtworkFetchResult.Failed;
                 _artworkCache.Set(id.Id, unsaved);
-                return ToArtworkInfo(id, unsaved, isSavedLocally: true);
+                return ToFetchResult(ToArtworkInfo(id, unsaved, isSavedLocally: true));
             }
         });
 
@@ -251,18 +299,18 @@ internal sealed class PixivFetchCoordinator
     /// the host, which stops a run on a streak of failures but must not count
     /// deleted artworks as those.
     /// </remarks>
-    private async Task<ArtworkRefreshResult> FetchArtworkAsync(
+    private async Task<ArtworkFetchResult> FetchArtworkAsync(
         ArtworkId id,
         bool saveToLocalCache,
         string inFlightKey,
-        Lazy<Task<ArtworkRefreshResult>> operation,
+        Lazy<Task<ArtworkFetchResult>> operation,
         CancellationToken ct)
     {
         try
         {
             var data = await _client.FetchArtworkAsync(id.Id, _pixivLanguage(), ct).ConfigureAwait(false);
             if (data is null)
-                return ArtworkRefreshResult.Gone;
+                return ArtworkFetchResult.Gone;
 
             var tags = data.Value.Tags
                 .Select(t => new ArtworkDiskCache.CachedTag(t.Tag, t.Translation))
@@ -284,17 +332,17 @@ internal sealed class PixivFetchCoordinator
                 }
             }
             return ToArtworkInfo(id, entry, saveToLocalCache) is { } info
-                ? ArtworkRefreshResult.Found(info)
-                : ArtworkRefreshResult.Failed;
+                ? ArtworkFetchResult.Found(info)
+                : ArtworkFetchResult.Failed;
         }
         catch (OperationCanceledException)
         {
-            return ArtworkRefreshResult.Failed;
+            return ArtworkFetchResult.Failed;
         }
         catch (Exception ex)
         {
             _log($"fetch failed for pixiv artwork {id.Id}: {ex.Message}");
-            return ArtworkRefreshResult.Failed;
+            return ArtworkFetchResult.Failed;
         }
         finally
         {
